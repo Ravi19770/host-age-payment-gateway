@@ -1,0 +1,10 @@
+services:
+  paymentgateway:
+    image: paymentgateway
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    environment:
+      NODE_ENV: production
+    ports:
+      - 5000:5000

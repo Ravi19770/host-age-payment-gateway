@@ -1,0 +1,16 @@
+openapi: 3.0.0
+info:
+  title: Payment Gateway API
+  version: 1.0.0
+  description: API documentation for payment gateway system
+
+servers:
+  - url: http://localhost:5000
+
+paths:
+  /api/health:
+    get:
+      summary: Health Check
+      responses:
+        200:
+          description: Server is running
