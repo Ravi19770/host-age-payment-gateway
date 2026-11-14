@@ -11,7 +11,7 @@ const IdempotencyKey = sequelize.define(
     },
 
     key: {
-      type: DataTypes.STRING,
+      type: DataTypes.STRING(128),
       allowNull: false,
       unique: true,
     },

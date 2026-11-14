@@ -51,9 +51,13 @@ const Payment = sequelize.define(
     },
 
     currency: {
-      type: DataTypes.STRING,
-      defaultValue: "INR",
-    },
+  type: DataTypes.STRING(3),
+  allowNull: false,
+  defaultValue: "INR",
+  validate: {
+    isIn: [["INR", "USD"]],
+  },
+},
 
     plan: {
       type: DataTypes.STRING,
