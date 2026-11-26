@@ -1,3 +1,4 @@
+
 const express = require("express");
 const router = express.Router();
 
@@ -20,18 +21,18 @@ router.post(
   paymentController.verifyPayment
 );
 
-// Get Single Payment
-router.get(
-  "/:id",
-  authMiddleware,
-  paymentController.getPayment
-);
-
-// Get All Payments
+// Get all payments for authenticated customer
 router.get(
   "/",
   authMiddleware,
   paymentController.getPayments
+);
+
+// Get single payment for authenticated customer
+router.get(
+  "/:id",
+  authMiddleware,
+  paymentController.getPayment
 );
 
 module.exports = router;

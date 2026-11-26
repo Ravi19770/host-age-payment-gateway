@@ -5,7 +5,8 @@ const asyncHandler = require("../utils/asyncHandler");
 exports.createOrder = asyncHandler(async (req, res) => {
   const result = await paymentService.createPayment(
     req.body,
-    req.idempotencyKey
+    req.idempotencyKey,
+    req.user
   );
 
   return res.status(201).json({
@@ -17,18 +18,19 @@ exports.createOrder = asyncHandler(async (req, res) => {
 
 // Verify Razorpay Payment
 exports.verifyPayment = asyncHandler(async (req, res) => {
-  const result = await paymentService.verifyPayment(req.body);
+  const result = await paymentService.verifyPayment(req.body, req.user);
 
   return res.status(200).json({
     success: true,
     message: "Payment verified successfully",
     payment: result.payment,
+    invoice: result.invoice || null,
   });
 });
 
-// Get Single Payment
+// Get Single Payment (scoped to authenticated user)
 exports.getPayment = asyncHandler(async (req, res) => {
-  const payment = await paymentService.getPayment(req.params.id);
+  const payment = await paymentService.getPayment(req.params.id, req.user.id);
 
   return res.json({
     success: true,
@@ -36,12 +38,12 @@ exports.getPayment = asyncHandler(async (req, res) => {
   });
 });
 
-// Get All Payments
+// Get All Payments (scoped to authenticated user)
 exports.getPayments = asyncHandler(async (req, res) => {
-  const payments = await paymentService.getPayments();
+  const result = await paymentService.getPayments(req.user.id, req.query);
 
   return res.json({
     success: true,
-    payments,
+    ...result,
   });
 });

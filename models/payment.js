@@ -1,3 +1,4 @@
+
 const { DataTypes } = require("sequelize");
 const { sequelize } = require("../config/db");
 
@@ -8,6 +9,11 @@ const Payment = sequelize.define(
       type: DataTypes.INTEGER,
       autoIncrement: true,
       primaryKey: true,
+    },
+
+    userId: {
+      type: DataTypes.INTEGER,
+      allowNull: true,
     },
 
     paymentId: {
@@ -24,6 +30,21 @@ const Payment = sequelize.define(
 
     razorpayPaymentId: {
       type: DataTypes.STRING,
+      allowNull: true,
+    },
+
+    razorpayInvoiceId: {
+      type: DataTypes.STRING,
+      allowNull: true,
+    },
+
+    razorpaySubscriptionId: {
+      type: DataTypes.STRING,
+      allowNull: true,
+    },
+
+    billingAddress: {
+      type: DataTypes.JSONB,
       allowNull: true,
     },
 
@@ -51,13 +72,13 @@ const Payment = sequelize.define(
     },
 
     currency: {
-  type: DataTypes.STRING(3),
-  allowNull: false,
-  defaultValue: "INR",
-  validate: {
-    isIn: [["INR", "USD"]],
-  },
-},
+      type: DataTypes.STRING(3),
+      allowNull: false,
+      defaultValue: "INR",
+      validate: {
+        isIn: [["INR", "USD"]],
+      },
+    },
 
     plan: {
       type: DataTypes.STRING,

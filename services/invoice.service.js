@@ -1,93 +1,991 @@
-const fs = require("fs");
-const path = require("path");
-const PDFDocument = require("pdfkit");
+const axios = require("axios");
+const razorpay = require("../config/razorpay");
+const ApiError = require("../utils/ApiError");
 
 const Invoice = require("../models/invoice");
 const Payment = require("../models/payment");
+const Subscription = require("../models/subscription");
+const invoiceRepository = require("../repositories/invoice.repository");
+
+const TRUSTED_RAZORPAY_HOSTS = new Set([
+  "rzp.io",
+  "razorpay.com",
+]);
+
+const isTrustedRazorpayUrl = (rawUrl) => {
+  if (!rawUrl || typeof rawUrl !== "string") return false;
+
+  try {
+    const parsed = new URL(rawUrl);
+
+    if (parsed.protocol !== "https:") return false;
+
+    const hostname = parsed.hostname.toLowerCase();
+
+    return (
+      TRUSTED_RAZORPAY_HOSTS.has(hostname) ||
+      hostname.endsWith(".rzp.io") ||
+      hostname.endsWith(".razorpay.com")
+    );
+  } catch {
+    return false;
+  }
+};
+
+const sanitizeRazorpayUrl = (rawUrl) => {
+  return isTrustedRazorpayUrl(rawUrl) ? rawUrl : null;
+};
+
+const toMajorUnits = (minorAmount) => {
+  if (
+    minorAmount === undefined ||
+    minorAmount === null ||
+    Number.isNaN(Number(minorAmount))
+  ) {
+    return null;
+  }
+
+  return Number((Number(minorAmount) / 100).toFixed(2));
+};
+
+const toDateFromUnix = (unixSeconds) => {
+  if (!unixSeconds || Number.isNaN(Number(unixSeconds))) {
+    return null;
+  }
+
+  return new Date(Number(unixSeconds) * 1000);
+};
+
+const sanitizeFilenamePart = (value) => {
+  return String(value || "invoice")
+    .replace(/[^a-zA-Z0-9_-]/g, "_")
+    .slice(0, 64);
+};
+
+const mapRazorpayError = (
+  err,
+  fallbackMessage = "Razorpay API error"
+) => {
+  const statusCode =
+    err?.statusCode ||
+    err?.response?.status ||
+    err?.status;
+
+  const description =
+    err?.error?.description ||
+    err?.response?.data?.error?.description ||
+    err?.message ||
+    fallbackMessage;
+
+  if (statusCode === 404) {
+    return new ApiError(404, description);
+  }
+
+  return new ApiError(502, description);
+};
 
 class InvoiceService {
+  isTrustedRazorpayUrl(url) {
+    return isTrustedRazorpayUrl(url);
+  }
 
   generateInvoiceNumber() {
     return `INV-${Date.now()}`;
   }
 
-  async createInvoice(paymentId) {
+  buildTaxDetails(rzpInvoice, amount, gst, total) {
+    const lineItems = Array.isArray(rzpInvoice?.line_items)
+      ? rzpInvoice.line_items.map((item) => ({
+        name: item.name || null,
+        description: item.description || null,
+        quantity: item.quantity || 1,
+        amount: toMajorUnits(item.amount),
+        taxableAmount: toMajorUnits(item.taxable_amount),
+        taxAmount: toMajorUnits(item.tax_amount),
+        grossAmount: toMajorUnits(item.gross_amount),
+        netAmount: toMajorUnits(item.net_amount),
+        taxes: Array.isArray(item.taxes) ? item.taxes : [],
+      }))
+      : [];
 
-    // Find payment
-    const payment = await Payment.findOne({
-      where: { paymentId }
-    });
+    return {
+      taxableAmount: amount,
+      gstAmount: gst,
+      totalAmount: total,
+      lineItems,
+    };
+  }
 
-    if (!payment) {
-      throw new Error("Payment not found");
-    }
+  mapRazorpayInvoiceFields(rzpInvoice, context = {}) {
+    const taxable = toMajorUnits(rzpInvoice.taxable_amount);
+    const tax = toMajorUnits(rzpInvoice.tax_amount);
+    const gross = toMajorUnits(rzpInvoice.gross_amount);
+    const razorpayTotal = toMajorUnits(rzpInvoice.amount);
 
-    // Prevent duplicate invoice
-    const existing = await Invoice.findOne({
-      where: {
-        invoiceNumber: `INV-${payment.paymentId}`
-      }
-    });
+    const total =
+      razorpayTotal ??
+      gross ??
+      (context.amount !== undefined && context.amount !== null
+        ? Number(Number(context.amount).toFixed(2))
+        : 0);
 
-    if (existing) {
-      return existing;
-    }
+    const gst = tax ?? 0;
 
-    const amount = Number(payment.amount);
-    const gst = Number((amount * 0.18).toFixed(2));
-    const total = Number((amount + gst).toFixed(2));
+    const amount =
+      taxable ??
+      Number(Math.max(0, total - gst).toFixed(2));
 
-    const invoice = await Invoice.create({
-      invoiceNumber: `INV-${payment.paymentId}`,
+    const customerDetails = rzpInvoice.customer_details || {};
+
+    const customerName =
+      customerDetails.customer_name ||
+      customerDetails.name ||
+      context.customerName ||
+      null;
+
+    const rawEmail =
+      customerDetails.customer_email ||
+      customerDetails.email ||
+      context.customerEmail ||
+      null;
+
+    const customerEmail = rawEmail
+      ? String(rawEmail).trim().toLowerCase()
+      : null;
+
+    const shortUrl = sanitizeRazorpayUrl(rzpInvoice.short_url);
+
+    const invoiceUrl = sanitizeRazorpayUrl(
+      rzpInvoice.invoice_url || rzpInvoice.short_url
+    );
+
+    const invoicePdfUrl = sanitizeRazorpayUrl(
+      rzpInvoice.pdf || rzpInvoice.pdf_url
+    );
+
+    const status = rzpInvoice.status
+      ? String(rzpInvoice.status).trim().toLowerCase()
+      : "issued";
+
+    return {
+      razorpayInvoiceId: rzpInvoice.id,
+
+      razorpayPaymentId:
+        rzpInvoice.payment_id ||
+        context.razorpayPaymentId ||
+        null,
+
+      razorpaySubscriptionId:
+        rzpInvoice.subscription_id ||
+        context.razorpaySubscriptionId ||
+        null,
+
+      razorpayOrderId:
+        rzpInvoice.order_id ||
+        context.razorpayOrderId ||
+        null,
+
+      invoiceNumber:
+        rzpInvoice.invoice_number ||
+        rzpInvoice.receipt ||
+        context.invoiceNumber ||
+        rzpInvoice.id,
+
+      customerName,
+      customerEmail,
+
+      billingAddress:
+        customerDetails.billing_address ||
+        context.billingAddress ||
+        null,
+
+      plan:
+        context.plan ||
+        rzpInvoice.notes?.plan ||
+        null,
+
+      currency: String(
+        rzpInvoice.currency || context.currency || "INR"
+      ).toUpperCase(),
+
       amount,
       gst,
+
+      taxDetails: this.buildTaxDetails(
+        rzpInvoice,
+        amount,
+        gst,
+        total
+      ),
+
       total,
-      pdfPath: null,
-    });
+      status,
+      invoiceUrl,
+      shortUrl,
+      invoicePdfUrl,
 
-    const pdfPath = await this.createPDF(invoice);
+      issuedAt:
+        toDateFromUnix(rzpInvoice.issued_at) ||
+        toDateFromUnix(rzpInvoice.date) ||
+        toDateFromUnix(rzpInvoice.created_at),
 
-    invoice.pdfPath = pdfPath;
+      paidAt: toDateFromUnix(rzpInvoice.paid_at),
+    };
+  }
 
-    await invoice.save();
+  async resolveContext(rzpInvoice, context = {}) {
+    let payment = context.payment || null;
 
-    console.log("✅ Invoice Created:", invoice.invoiceNumber);
+    const notes = rzpInvoice.notes || {};
+
+    const paymentId =
+      context.paymentId ||
+      notes.hostage_payment_id ||
+      null;
+
+    if (!payment && paymentId) {
+      payment = await Payment.findOne({
+        where: { paymentId },
+      });
+    }
+
+    if (!payment && rzpInvoice.payment_id) {
+      payment = await Payment.findOne({
+        where: {
+          razorpayPaymentId: rzpInvoice.payment_id,
+        },
+      });
+    }
+
+    if (!payment && rzpInvoice.order_id) {
+      payment = await Payment.findOne({
+        where: {
+          razorpayOrderId: rzpInvoice.order_id,
+        },
+      });
+    }
+
+    let subscription = context.subscription || null;
+
+    if (!subscription && context.subscriptionId) {
+      subscription = await Subscription.findByPk(
+        context.subscriptionId
+      );
+    }
+
+    if (!subscription && rzpInvoice.subscription_id) {
+      subscription = await Subscription.findOne({
+        where: {
+          razorpaySubscriptionId: rzpInvoice.subscription_id,
+        },
+      });
+    }
+
+    const userId =
+      context.userId ??
+      payment?.userId ??
+      subscription?.userId ??
+      (notes.hostage_user_id
+        ? Number(notes.hostage_user_id)
+        : null);
+
+    return {
+      ...context,
+
+      payment,
+      subscription,
+
+      userId,
+
+      paymentId:
+        context.paymentId ||
+        payment?.paymentId ||
+        paymentId ||
+        null,
+
+      subscriptionId:
+        context.subscriptionId ||
+        subscription?.id ||
+        null,
+
+      razorpayPaymentId:
+        context.razorpayPaymentId ||
+        payment?.razorpayPaymentId ||
+        rzpInvoice.payment_id ||
+        null,
+
+      razorpayOrderId:
+        context.razorpayOrderId ||
+        payment?.razorpayOrderId ||
+        rzpInvoice.order_id ||
+        null,
+
+      razorpaySubscriptionId:
+        context.razorpaySubscriptionId ||
+        subscription?.razorpaySubscriptionId ||
+        rzpInvoice.subscription_id ||
+        null,
+
+      customerName:
+        context.customerName ||
+        payment?.customerName ||
+        null,
+
+      customerEmail:
+        context.customerEmail ||
+        payment?.email ||
+        null,
+
+      billingAddress:
+        context.billingAddress ||
+        payment?.billingAddress ||
+        null,
+
+      plan:
+        context.plan ||
+        payment?.plan ||
+        subscription?.plan ||
+        notes.plan ||
+        null,
+
+      currency:
+        context.currency ||
+        payment?.currency ||
+        rzpInvoice.currency ||
+        "INR",
+
+      amount:
+        context.amount ??
+        (payment?.amount !== undefined
+          ? Number(payment.amount)
+          : null),
+    };
+  }
+
+  async upsertFromRazorpayInvoice(rzpInvoice, context = {}) {
+    if (!rzpInvoice || !rzpInvoice.id) {
+      throw new ApiError(
+        502,
+        "Invalid invoice response from Razorpay"
+      );
+    }
+
+    const resolved = await this.resolveContext(
+      rzpInvoice,
+      context
+    );
+
+    const mapped = this.mapRazorpayInvoiceFields(
+      rzpInvoice,
+      resolved
+    );
+
+    let existing =
+      await invoiceRepository.findByRazorpayInvoiceId(
+        rzpInvoice.id
+      );
+
+    if (!existing && resolved.paymentId) {
+      existing = await invoiceRepository.findByPaymentId(
+        resolved.paymentId
+      );
+    }
+
+    if (!existing && mapped.razorpayPaymentId) {
+      existing =
+        await invoiceRepository.findByRazorpayPaymentId(
+          mapped.razorpayPaymentId
+        );
+    }
+
+    if (!existing && mapped.razorpayOrderId) {
+      existing =
+        await invoiceRepository.findByRazorpayOrderId(
+          mapped.razorpayOrderId
+        );
+    }
+
+    const payload = {
+      ...mapped,
+
+      userId:
+        existing?.userId ??
+        resolved.userId ??
+        null,
+
+      paymentId:
+        existing?.paymentId ??
+        resolved.paymentId ??
+        null,
+
+      subscriptionId:
+        existing?.subscriptionId ??
+        resolved.subscriptionId ??
+        null,
+    };
+
+    let invoice;
+
+    if (existing) {
+      invoice = await existing.update(payload);
+    } else {
+      try {
+        invoice = await invoiceRepository.create(payload);
+      } catch (err) {
+        if (err.name !== "SequelizeUniqueConstraintError") {
+          throw err;
+        }
+
+        const duplicate =
+          await invoiceRepository.findByRazorpayInvoiceId(
+            rzpInvoice.id
+          );
+
+        if (!duplicate) {
+          throw err;
+        }
+
+        invoice = await duplicate.update(payload);
+      }
+    }
+
+    // Synchronize payment fields only when those attributes
+    // are actually defined in the Sequelize Payment model.
+    if (resolved.paymentId) {
+      const paymentUpdate = {};
+
+      if (Payment.rawAttributes.razorpayInvoiceId) {
+        paymentUpdate.razorpayInvoiceId =
+          invoice.razorpayInvoiceId;
+      }
+
+      if (Payment.rawAttributes.invoiceNumber) {
+        paymentUpdate.invoiceNumber =
+          invoice.invoiceNumber;
+      }
+
+      if (Object.keys(paymentUpdate).length > 0) {
+        await Payment.update(paymentUpdate, {
+          where: {
+            paymentId: resolved.paymentId,
+          },
+        });
+      }
+    }
 
     return invoice;
   }
 
-  async createPDF(invoice) {
+  buildCreateInvoicePayload(payment, options = {}) {
+    const currency = String(
+      payment.currency || "INR"
+    ).toUpperCase();
 
-    const fileName = `${invoice.invoiceNumber}.pdf`;
+    const amountMinor = Math.round(
+      Number(payment.amount) * 100
+    );
 
-    const dir = path.join(process.cwd(), "uploads", "invoice");
-
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    if (!Number.isFinite(amountMinor) || amountMinor <= 0) {
+      throw new ApiError(
+        400,
+        "Payment amount is invalid for invoice creation"
+      );
     }
 
-    const filePath = path.join(dir, fileName);
+    const billing =
+      options.billingAddress ||
+      payment.billingAddress ||
+      null;
 
-    const doc = new PDFDocument();
+    const customer = {
+      name: payment.customerName || "Host-Age Customer",
+      email: payment.email,
+    };
 
-    doc.pipe(fs.createWriteStream(filePath));
+    if (
+      billing &&
+      billing.line1 &&
+      billing.zipcode &&
+      billing.city &&
+      billing.country
+    ) {
+      customer.billing_address = {
+        line1: billing.line1,
+        ...(billing.line2 ? { line2: billing.line2 } : {}),
+        zipcode: billing.zipcode,
+        city: billing.city,
+        ...(billing.state ? { state: billing.state } : {}),
+        country: billing.country,
+      };
+    }
 
-    doc.fontSize(20).text("INVOICE", { align: "center" });
+    return {
+      type: "invoice",
 
-    doc.moveDown();
+      description: `Host-Age ${payment.plan || "Hosting"} Plan${payment.domain ? ` - ${payment.domain}` : ""
+        }`,
 
-    doc.text(`Invoice No: ${invoice.invoiceNumber}`);
-    doc.text(`Amount: ₹${invoice.amount}`);
-    doc.text(`GST: ₹${invoice.gst}`);
-    doc.text(`Total: ₹${invoice.total}`);
+      currency,
+      customer,
 
-    doc.moveDown();
+      line_items: [
+        {
+          name: `Host-Age ${payment.plan || "Hosting"} Plan`,
 
-    doc.text("Payment Successful");
+          description: payment.domain
+            ? `Domain: ${payment.domain}`
+            : "Host-Age hosting subscription",
 
-    doc.end();
+          amount: amountMinor,
+          currency,
+          quantity: 1,
+        },
+      ],
 
-    return filePath;
+      sms_notify: 0,
+      email_notify: 0,
+
+      receipt: `HA-${String(payment.paymentId)
+        .replace(/[^a-zA-Z0-9_-]/g, "")
+        .slice(0, 32)}`,
+
+      notes: {
+        hostage_user_id: payment.userId
+          ? String(payment.userId)
+          : "",
+
+        hostage_payment_id: String(payment.paymentId),
+
+        ...(payment.razorpayPaymentId
+          ? {
+            razorpay_payment_id: String(
+              payment.razorpayPaymentId
+            ),
+          }
+          : {}),
+
+        ...(payment.plan
+          ? { plan: String(payment.plan) }
+          : {}),
+      },
+    };
+  }
+
+  async createOrSyncInvoiceForPayment(
+    paymentOrId,
+    options = {}
+  ) {
+    const payment =
+      typeof paymentOrId === "string"
+        ? await Payment.findOne({
+          where: { paymentId: paymentOrId },
+        })
+        : paymentOrId;
+
+    if (!payment) {
+      throw new ApiError(404, "Payment record not found");
+    }
+
+    if (
+      options.userId !== undefined &&
+      options.userId !== null &&
+      String(payment.userId) !== String(options.userId)
+    ) {
+      throw new ApiError(404, "Payment record not found");
+    }
+
+    const existing =
+      await invoiceRepository.findByPaymentId(
+        payment.paymentId
+      );
+
+    if (
+      existing?.razorpayInvoiceId &&
+      !options.forceRefresh
+    ) {
+      return existing;
+    }
+
+    const existingRazorpayInvoiceId =
+      options.razorpayInvoiceId ||
+      options.razorpayPayment?.invoice_id ||
+      payment.razorpayInvoiceId ||
+      existing?.razorpayInvoiceId ||
+      null;
+
+    let razorpayInvoice;
+
+    try {
+      if (existingRazorpayInvoiceId) {
+        razorpayInvoice = await razorpay.invoices.fetch(
+          existingRazorpayInvoiceId
+        );
+      } else {
+        const payload = this.buildCreateInvoicePayload(
+          payment,
+          options
+        );
+
+        razorpayInvoice = await razorpay.invoices.create(
+          payload
+        );
+      }
+    } catch (err) {
+      throw mapRazorpayError(
+        err,
+        "Failed to communicate with Razorpay Invoices API"
+      );
+    }
+
+    return this.upsertFromRazorpayInvoice(
+      razorpayInvoice,
+      {
+        payment,
+        paymentId: payment.paymentId,
+        userId: options.userId ?? payment.userId,
+      }
+    );
+  }
+
+  // Backward-compatible worker entry point.
+  async createInvoice(paymentId) {
+    return this.createOrSyncInvoiceForPayment(paymentId);
+  }
+
+  formatInvoiceDto(invoice) {
+    const raw = invoice.toJSON
+      ? invoice.toJSON()
+      : invoice;
+
+    const safeUrl = sanitizeRazorpayUrl(
+      raw.shortUrl || raw.invoiceUrl
+    );
+
+    return {
+      id: raw.id,
+      invoiceNumber: raw.invoiceNumber,
+
+      razorpayInvoiceId: raw.razorpayInvoiceId,
+      paymentId: raw.paymentId,
+      razorpayPaymentId: raw.razorpayPaymentId,
+
+      subscriptionId: raw.subscriptionId,
+      razorpaySubscriptionId: raw.razorpaySubscriptionId,
+      razorpayOrderId: raw.razorpayOrderId,
+
+      customerName: raw.customerName,
+      customerEmail: raw.customerEmail,
+      billingAddress: raw.billingAddress,
+
+      plan:
+        raw.plan ||
+        raw.payment?.plan ||
+        raw.subscription?.plan ||
+        null,
+
+      amount: Number(raw.amount || 0),
+      currency: raw.currency,
+
+      gst: Number(raw.gst || 0),
+      taxDetails: raw.taxDetails,
+      total: Number(raw.total || 0),
+
+      status: raw.status,
+
+      invoiceUrl: safeUrl,
+      shortUrl: sanitizeRazorpayUrl(raw.shortUrl),
+
+      hasDownloadablePdf: Boolean(
+        sanitizeRazorpayUrl(raw.invoicePdfUrl) ||
+        safeUrl
+      ),
+
+      downloadPath: raw.id
+        ? `/api/invoices/${raw.id}/download`
+        : null,
+
+      issuedAt: raw.issuedAt,
+      paidAt: raw.paidAt,
+
+      createdAt: raw.createdAt,
+      updatedAt: raw.updatedAt,
+
+      payment: raw.payment || null,
+      subscription: raw.subscription || null,
+    };
+  }
+
+  async listCustomerInvoices(userId, query = {}) {
+    if (!userId) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const page = Math.max(
+      1,
+      Number(query.page) || 1
+    );
+
+    const limit = Math.min(
+      100,
+      Math.max(1, Number(query.limit) || 10)
+    );
+
+    const { rows, count } =
+      await invoiceRepository.findAllByUser(userId, {
+        page,
+        limit,
+        sortBy: query.sortBy,
+        sortOrder: query.sortOrder,
+        status: query.status,
+      });
+
+    return {
+      invoices: rows.map((invoice) =>
+        this.formatInvoiceDto(invoice)
+      ),
+
+      pagination: {
+        total: count,
+        page,
+        limit,
+        totalPages: Math.ceil(count / limit) || 1,
+      },
+    };
+  }
+
+  async getCustomerInvoice(identifier, userId) {
+    if (!userId) {
+      throw new ApiError(401, "Authentication required");
+    }
+
+    const invoice =
+      await invoiceRepository.findByIdForUser(
+        identifier,
+        userId
+      );
+
+    if (!invoice) {
+      throw new ApiError(404, "Invoice not found");
+    }
+
+    return this.formatInvoiceDto(invoice);
+  }
+
+  async syncCustomerInvoice(identifier, userId) {
+    let invoice =
+      await invoiceRepository.findByIdForUser(
+        identifier,
+        userId
+      );
+
+    if (!invoice) {
+      throw new ApiError(404, "Invoice not found");
+    }
+
+    if (!invoice.razorpayInvoiceId) {
+      throw new ApiError(
+        400,
+        "Invoice is not linked to a Razorpay invoice ID"
+      );
+    }
+
+    let razorpayInvoice;
+
+    try {
+      razorpayInvoice = await razorpay.invoices.fetch(
+        invoice.razorpayInvoiceId
+      );
+    } catch (err) {
+      throw mapRazorpayError(
+        err,
+        "Failed to fetch invoice from Razorpay"
+      );
+    }
+
+    invoice = await this.upsertFromRazorpayInvoice(
+      razorpayInvoice,
+      {
+        userId,
+        paymentId: invoice.paymentId,
+        subscriptionId: invoice.subscriptionId,
+      }
+    );
+
+    return this.formatInvoiceDto(invoice);
+  }
+
+  async fetchPdfBufferFromUrl(pdfUrl) {
+    if (!isTrustedRazorpayUrl(pdfUrl)) {
+      throw new ApiError(
+        502,
+        "Untrusted Razorpay invoice PDF URL"
+      );
+    }
+
+    let response;
+
+    try {
+      response = await axios.get(pdfUrl, {
+        responseType: "arraybuffer",
+        timeout: 20000,
+
+        // Do not follow redirects to an unverified host.
+        maxRedirects: 0,
+
+        maxContentLength: 25 * 1024 * 1024,
+      });
+    } catch (err) {
+      throw err;
+    }
+
+    const buffer = Buffer.from(response.data);
+
+    const contentType = String(
+      response.headers?.["content-type"] || ""
+    ).toLowerCase();
+
+    const isPdf =
+      contentType.includes("application/pdf") ||
+      buffer.subarray(0, 5).toString("ascii") === "%PDF-";
+
+    if (!isPdf) {
+      const error = new Error(
+        "Razorpay URL did not return a valid PDF"
+      );
+
+      error.code = "NOT_A_PDF";
+
+      throw error;
+    }
+
+    return buffer;
+  }
+
+  async downloadCustomerInvoice(identifier, userId) {
+    let invoice =
+      await invoiceRepository.findByIdForUser(
+        identifier,
+        userId
+      );
+
+    if (!invoice) {
+      throw new ApiError(404, "Invoice not found");
+    }
+
+    if (!invoice.razorpayInvoiceId) {
+      throw new ApiError(
+        404,
+        "Original Razorpay invoice is unavailable for this record"
+      );
+    }
+
+    const refreshFromRazorpay = async () => {
+      let razorpayInvoice;
+
+      try {
+        razorpayInvoice = await razorpay.invoices.fetch(
+          invoice.razorpayInvoiceId
+        );
+      } catch (err) {
+        throw mapRazorpayError(
+          err,
+          "Failed to retrieve invoice details from Razorpay"
+        );
+      }
+
+      invoice = await this.upsertFromRazorpayInvoice(
+        razorpayInvoice,
+        {
+          userId,
+          paymentId: invoice.paymentId,
+          subscriptionId: invoice.subscriptionId,
+        }
+      );
+    };
+
+    if (!invoice.invoicePdfUrl && !invoice.shortUrl) {
+      await refreshFromRazorpay();
+    }
+
+    const filename = `invoice-${sanitizeFilenamePart(
+      invoice.invoiceNumber || invoice.razorpayInvoiceId
+    )}.pdf`;
+
+    if (
+      invoice.invoicePdfUrl &&
+      isTrustedRazorpayUrl(invoice.invoicePdfUrl)
+    ) {
+      try {
+        const buffer = await this.fetchPdfBufferFromUrl(
+          invoice.invoicePdfUrl
+        );
+
+        return {
+          mode: "stream",
+          buffer,
+          filename,
+          contentType: "application/pdf",
+          invoice: this.formatInvoiceDto(invoice),
+        };
+      } catch (err) {
+        const statusCode =
+          err?.response?.status ||
+          err?.statusCode;
+
+        const shouldRefresh =
+          [301, 302, 401, 403, 404, 410].includes(statusCode) ||
+          err?.code === "NOT_A_PDF";
+
+        if (shouldRefresh) {
+          await refreshFromRazorpay();
+
+          if (
+            invoice.invoicePdfUrl &&
+            isTrustedRazorpayUrl(invoice.invoicePdfUrl)
+          ) {
+            try {
+              const refreshedBuffer =
+                await this.fetchPdfBufferFromUrl(
+                  invoice.invoicePdfUrl
+                );
+
+              return {
+                mode: "stream",
+                buffer: refreshedBuffer,
+                filename,
+                contentType: "application/pdf",
+                invoice: this.formatInvoiceDto(invoice),
+              };
+            } catch {
+              // Continue to the hosted invoice URL fallback.
+            }
+          }
+        } else if (!invoice.shortUrl && !invoice.invoiceUrl) {
+          throw new ApiError(
+            502,
+            "Failed to download invoice PDF from Razorpay"
+          );
+        }
+      }
+    }
+
+    const verifiedUrl = sanitizeRazorpayUrl(
+      invoice.shortUrl || invoice.invoiceUrl
+    );
+
+    if (verifiedUrl) {
+      return {
+        mode: "redirect",
+        url: verifiedUrl,
+        filename,
+        invoice: this.formatInvoiceDto(invoice),
+      };
+    }
+
+    throw new ApiError(
+      404,
+      "Original Razorpay invoice PDF or hosted URL is currently unavailable"
+    );
   }
 }
 

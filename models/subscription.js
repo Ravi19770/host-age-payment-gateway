@@ -1,6 +1,6 @@
+
 const { DataTypes } = require("sequelize");
 const { sequelize } = require("../config/db");
-
 
 const Subscription = sequelize.define(
   "Subscription",
@@ -16,13 +16,17 @@ const Subscription = sequelize.define(
       allowNull: false,
     },
 
+    razorpaySubscriptionId: {
+      type: DataTypes.STRING,
+      allowNull: true,
+    },
+
     plan: {
-      type: DataTypes.ENUM(
-        "BASIC",
-        "PRO",
-        "BUSINESS"
-      ),
+      type: DataTypes.STRING,
       allowNull: false,
+      validate: {
+        isIn: [["BASIC", "PRO", "BUSINESS"]],
+      },
     },
 
     startDate: {
@@ -31,6 +35,16 @@ const Subscription = sequelize.define(
     },
 
     endDate: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+
+    currentPeriodStart: {
+      type: DataTypes.DATE,
+      allowNull: true,
+    },
+
+    currentPeriodEnd: {
       type: DataTypes.DATE,
       allowNull: true,
     },
@@ -44,6 +58,16 @@ const Subscription = sequelize.define(
   {
     tableName: "subscriptions",
     timestamps: true,
+    indexes: [
+      {
+        fields: ["userId"],
+      },
+      {
+        unique: true,
+        name: "subscriptions_razorpay_subscription_id",
+        fields: ["razorpaySubscriptionId"],
+      },
+    ],
   }
 );
 

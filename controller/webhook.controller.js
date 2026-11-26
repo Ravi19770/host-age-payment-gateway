@@ -1,44 +1,37 @@
-const crypto = require("crypto");
+const webhookService = require("../services/webhook.service");
 
 exports.paymentWebhook = async (req, res) => {
   try {
-    const signature = req.headers["x-razorpay-signature"];
-
-    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
-
-    // IMPORTANT: raw body buffer → string
-    const body = req.body.toString();
-
-    const expected = crypto
-      .createHmac("sha256", secret)
-      .update(body)
-      .digest("hex");
-
-    if (signature !== expected) {
+    if (!Buffer.isBuffer(req.body)) {
       return res.status(400).json({
         success: false,
-        message: "Invalid signature",
+        message: "Raw webhook body is required",
       });
     }
 
-    const event = JSON.parse(body).event;
+    const result = await webhookService.handleEvent(
+      req.body,
+      req.headers["x-razorpay-signature"],
+      req.headers
+    );
 
-    switch (event) {
-      case "payment.captured":
-        console.log("PAYMENT SUCCESS");
-        break;
-
-      case "payment.failed":
-        console.log("PAYMENT FAILED");
-        break;
-    }
-
-    return res.json({ received: true });
-
+    return res.status(200).json(result);
   } catch (err) {
-    return res.status(500).json({
+    const statusCode =
+      Number.isInteger(err.statusCode) &&
+      err.statusCode >= 400 &&
+      err.statusCode <= 599
+        ? err.statusCode
+        : 500;
+
+    console.error("Razorpay webhook processing failed:", err);
+
+    return res.status(statusCode).json({
       success: false,
-      message: err.message,
+      message:
+        statusCode === 500
+          ? "Webhook processing failed"
+          : err.message,
     });
   }
 };

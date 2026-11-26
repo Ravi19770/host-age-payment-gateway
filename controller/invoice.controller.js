@@ -1,39 +1,91 @@
-const { error } = require("node:console");
-const Invoice = require("../models/invoice");
 
-const Payment = require("../models/Payment");
-
-const InvoiceService = require("../services/invoice.service");
+const asyncHandler = require("../utils/asyncHandler");
+const invoiceService = require("../services/invoice.service");
 
 class InvoiceController {
+  // POST /api/invoices/generate/:paymentId
+  generateInvoice = asyncHandler(async (req, res) => {
+    const invoice = await invoiceService.createOrSyncInvoiceForPayment(
+      req.params.paymentId,
+      { userId: req.user.id }
+    );
 
-  async generateInvoice(req, res) {
-    // your code
-  }
+    return res.status(201).json({
+      success: true,
+      invoice: invoiceService.formatInvoiceDto(invoice),
+    });
+  });
 
-  async getInvoice(req, res) {
-    try {
-      const invoice = await Invoice.findById(req.params.id);
+  // GET /api/invoices
+  getInvoices = asyncHandler(async (req, res) => {
+    const result = await invoiceService.listCustomerInvoices(
+      req.user.id,
+      req.query
+    );
 
-      if (!invoice) {
-        return res.status(404).json({
-          success: false,
-          message: "Invoice not found"
-        });
-      }
+    return res.status(200).json({
+      success: true,
+      ...result,
+    });
+  });
 
-      return res.json({
+  // GET /api/invoices/:id
+  getInvoice = asyncHandler(async (req, res) => {
+    const invoice = await invoiceService.getCustomerInvoice(
+      req.params.id,
+      req.user.id
+    );
+
+    return res.status(200).json({
+      success: true,
+      invoice,
+    });
+  });
+
+  // GET /api/invoices/:id/download
+  downloadInvoice = asyncHandler(async (req, res) => {
+    const result = await invoiceService.downloadCustomerInvoice(
+      req.params.id,
+      req.user.id
+    );
+
+    if (result.mode === "stream") {
+      res.setHeader("Content-Type", result.contentType);
+      res.setHeader(
+        "Content-Disposition",
+        `attachment; filename="${result.filename}"`
+      );
+      res.setHeader("Cache-Control", "private, no-store");
+
+      return res.status(200).send(result.buffer);
+    }
+
+    if (
+      req.query.redirect === "false" ||
+      String(req.headers.accept || "").includes("application/json")
+    ) {
+      return res.status(200).json({
         success: true,
-        invoice
-      });
-
-    } catch (error) {
-      return res.status(500).json({
-        success: false,
-        message: error.message
+        downloadUrl: result.url,
+        invoice: result.invoice,
       });
     }
-  }
+
+    return res.redirect(302, result.url);
+  });
+
+  // POST /api/invoices/:id/sync
+  syncInvoice = asyncHandler(async (req, res) => {
+    const invoice = await invoiceService.syncCustomerInvoice(
+      req.params.id,
+      req.user.id
+    );
+
+    return res.status(200).json({
+      success: true,
+      invoice,
+    });
+  });
 }
 
 module.exports = new InvoiceController();
