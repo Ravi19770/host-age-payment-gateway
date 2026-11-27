@@ -8,14 +8,14 @@
     "dev": "nodemon server.js",
     "test": "jest --runInBand",
     "migrate": "node scripts/migrate.js",
-    "migrate:undo": "node scripts/migrate.js down",
-    "test": "jest --runInBand"
+    "migrate:undo": "node scripts/migrate.js down"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "bull": "^4.16.5",
     "bullmq": "^5.78.0",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
