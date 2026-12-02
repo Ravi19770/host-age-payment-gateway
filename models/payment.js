@@ -12,7 +12,7 @@ const Payment = sequelize.define(
     },
 
     userId: {
-      type: DataTypes.INTEGER,
+      type: DataTypes.UUID,
       allowNull: true,
     },
 

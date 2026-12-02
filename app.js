@@ -8,7 +8,14 @@ const auth = require("./middlewares/auth.middleware");
 
 const app = express();
 
-app.use(cors());
+app.use(cors({
+  origin: [
+    "http://localhost:3000",
+    "https://host-age.in",
+    "https://www.host-age.in"
+  ],
+  credentials: true
+}));
 app.use(helmet());
 app.use(morgan("dev"));
 

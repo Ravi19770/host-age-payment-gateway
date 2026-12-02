@@ -11,7 +11,7 @@ const Invoice = sequelize.define(
       primaryKey: true,
     },
     userId: {
-      type: DataTypes.INTEGER,
+      type: DataTypes.UUID,
       allowNull: true,
     },
     paymentId: {

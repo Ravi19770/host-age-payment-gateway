@@ -37,26 +37,28 @@ module.exports = (req, res, next) => {
     const payload = verifyJwt(token, secret);
 
     const authenticatedId =
-      payload.id ??
-      payload.userId ??
-      payload.merchantId ??
-      payload.sub;
+  payload.id ??
+  payload.userId ??
+  payload.merchantId ??
+  payload.sub;
 
-    const id = Number(authenticatedId);
+const id = String(authenticatedId ?? "").trim();
 
-    if (!Number.isSafeInteger(id) || id <= 0) {
-      return res.status(401).json({
-        success: false,
-        message: "Invalid authentication identity",
-      });
-    }
+if (!id || id.length > 128) {
+  return res.status(401).json({
+    success: false,
+    message: "Invalid authentication identity",
+  });
+}
 
-    req.user = {
-      ...payload,
-      id,
-    };
+req.user = {
+  ...payload,
+  id,
+};
 
-    return next();
+return next();
+
+
   } catch (error) {
     if (error.code === "JWT_CONFIG_ERROR") {
       return res.status(500).json({

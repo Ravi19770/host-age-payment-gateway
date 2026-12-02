@@ -12,7 +12,7 @@ const Subscription = sequelize.define(
     },
 
     userId: {
-      type: DataTypes.INTEGER,
+      type: DataTypes.UUID,
       allowNull: false,
     },
 
