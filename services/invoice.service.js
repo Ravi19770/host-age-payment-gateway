@@ -25,7 +25,8 @@ const isTrustedRazorpayUrl = (rawUrl) => {
     return (
       TRUSTED_RAZORPAY_HOSTS.has(hostname) ||
       hostname.endsWith(".rzp.io") ||
-      hostname.endsWith(".razorpay.com")
+      hostname.endsWith(".razorpay.com") ||
+      /^rzp-\d+-prod-api-invoices\.s3\.ap-south-1\.amazonaws\.com$/.test(hostname)
     );
   } catch {
     return false;
@@ -286,7 +287,7 @@ class InvoiceService {
       payment?.userId ??
       subscription?.userId ??
       (notes.hostage_user_id
-        ? Number(notes.hostage_user_id)
+        ? String(notes.hostage_user_id)
         : null);
 
     return {
@@ -814,6 +815,65 @@ class InvoiceService {
     return this.formatInvoiceDto(invoice);
   }
 
+  async fetchSignedPdfUrlFromHostedInvoice(invoiceUrl) {
+    if (!isTrustedRazorpayUrl(invoiceUrl)) {
+      throw new ApiError(502, "Untrusted Razorpay hosted invoice URL");
+    }
+
+    let response = await axios.get(invoiceUrl, {
+      responseType: "text",
+      timeout: 20000,
+      maxRedirects: 0,
+      maxContentLength: 5 * 1024 * 1024,
+      headers: { Accept: "text/html" },
+      validateStatus: (status) => status < 400,
+    });
+
+    if ([301, 302, 303, 307, 308].includes(response.status)) {
+      const redirectUrl = response.headers.location;
+
+      if (!isTrustedRazorpayUrl(redirectUrl)) {
+        throw new ApiError(502, "Untrusted Razorpay invoice redirect");
+      }
+
+      response = await axios.get(redirectUrl, {
+        responseType: "text",
+        timeout: 20000,
+        maxRedirects: 0,
+        maxContentLength: 5 * 1024 * 1024,
+        headers: { Accept: "text/html" },
+      });
+    }
+
+    const match = String(response.data || "").match(
+      /var\s+data\s*=\s*(\{[\s\S]*?\});/
+    );
+
+    if (!match) {
+      throw new ApiError(502, "Razorpay invoice PDF link was not found");
+    }
+
+    let data;
+    try {
+      data = JSON.parse(match[1]);
+    } catch {
+      throw new ApiError(502, "Invalid Razorpay invoice response");
+    }
+
+    const signedPdfUrl = data?.invoice?.signed_pdf_url;
+
+    if (
+      !signedPdfUrl ||
+      new URL(signedPdfUrl).hostname !==
+        "rzp-1415-prod-api-invoices.s3.ap-south-1.amazonaws.com" ||
+      !isTrustedRazorpayUrl(signedPdfUrl)
+    ) {
+      throw new ApiError(502, "Razorpay returned an untrusted PDF URL");
+    }
+
+    return signedPdfUrl;
+  }
+
   async fetchPdfBufferFromUrl(pdfUrl) {
     if (!isTrustedRazorpayUrl(pdfUrl)) {
       throw new ApiError(
@@ -969,9 +1029,34 @@ class InvoiceService {
       }
     }
 
-    const verifiedUrl = sanitizeRazorpayUrl(
+    const hostedInvoiceUrl = sanitizeRazorpayUrl(
       invoice.shortUrl || invoice.invoiceUrl
     );
+
+    if (hostedInvoiceUrl) {
+      try {
+        const signedPdfUrl =
+          await this.fetchSignedPdfUrlFromHostedInvoice(hostedInvoiceUrl);
+
+        const pdfBuffer =
+          await this.fetchPdfBufferFromUrl(signedPdfUrl);
+
+        return {
+          mode: "stream",
+          buffer: pdfBuffer,
+          filename,
+          contentType: "application/pdf",
+          invoice: this.formatInvoiceDto(invoice),
+        };
+      } catch (err) {
+        console.error(
+          "Razorpay signed invoice PDF download failed:",
+          err.message
+        );
+      }
+    }
+
+    const verifiedUrl = hostedInvoiceUrl;
 
     if (verifiedUrl) {
       return {
