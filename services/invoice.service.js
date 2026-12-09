@@ -1,4 +1,5 @@
 const axios = require("axios");
+const PDFDocument = require("pdfkit");
 const razorpay = require("../config/razorpay");
 const ApiError = require("../utils/ApiError");
 
@@ -360,6 +361,23 @@ class InvoiceService {
         (payment?.amount !== undefined
           ? Number(payment.amount)
           : null),
+
+      baseAmount:
+        payment?.baseAmount != null
+          ? Number(payment.baseAmount)
+          : null,
+
+      gstAmount:
+        payment?.gstAmount != null
+          ? Number(payment.gstAmount)
+          : 0,
+
+      gstRate:
+        payment?.gstRate != null
+          ? Number(payment.gstRate)
+          : 0,
+
+      taxType: payment?.taxType || "NONE",
     };
   }
 
@@ -406,8 +424,78 @@ class InvoiceService {
         );
     }
 
+    // Build local GST details from the saved payment tax calculation.
+    const localGstAmount = Number(resolved.gstAmount || 0);
+    const localBaseAmount = Number(resolved.baseAmount || 0);
+    const localTaxType = resolved.taxType || "NONE";
+
+    const createLocalGstInvoice =
+      String(process.env.GST_ENABLED).toLowerCase() === "true" &&
+      localGstAmount > 0 &&
+      localBaseAmount > 0 &&
+      ["CGST_SGST", "IGST"].includes(localTaxType);
+
+    const localTaxDetails = createLocalGstInvoice
+      ? {
+          localTaxInvoice: true,
+          source: "HOSTAGE_LOCAL",
+          gstRate: Number(resolved.gstRate || 0),
+          taxType: localTaxType,
+          cgstAmount:
+            localTaxType === "CGST_SGST"
+              ? Number((localGstAmount / 2).toFixed(2))
+              : 0,
+          sgstAmount:
+            localTaxType === "CGST_SGST"
+              ? Number((localGstAmount - localGstAmount / 2).toFixed(2))
+              : 0,
+          igstAmount:
+            localTaxType === "IGST" ? localGstAmount : 0,
+          sacCode: process.env.GST_SAC_CODE || "",
+          supplier: {
+            legalName: process.env.GST_LEGAL_NAME || "",
+            gstin: process.env.GSTIN || "",
+            address: process.env.GST_REGISTERED_ADDRESS || "",
+            stateName: process.env.GST_STATE_NAME || "",
+            stateCode: process.env.GST_STATE_CODE || "",
+          },
+          customerStateCode:
+            resolved.billingAddress?.stateCode ||
+            resolved.billingAddress?.state_code ||
+            "",
+        }
+      : null;
+
+    // Preserve locally calculated GST details during Razorpay refresh.
+    const preserveLocalGst =
+      existing &&
+      Number(existing.gst || 0) > 0 &&
+      existing.taxDetails &&
+      typeof existing.taxDetails === "object";
+
     const payload = {
       ...mapped,
+
+      ...(localTaxDetails
+        ? {
+            amount: localBaseAmount,
+            gst: localGstAmount,
+            total: Number(resolved.amount || 0),
+            taxDetails: localTaxDetails,
+            billingAddress:
+              resolved.billingAddress || mapped.billingAddress,
+          }
+        : {}),
+
+      ...(preserveLocalGst
+        ? {
+            amount: existing.amount,
+            gst: existing.gst,
+            taxDetails: existing.taxDetails,
+            total: existing.total,
+            billingAddress: existing.billingAddress || mapped.billingAddress,
+          }
+        : {}),
 
       userId:
         existing?.userId ??
@@ -697,6 +785,7 @@ class InvoiceService {
       shortUrl: sanitizeRazorpayUrl(raw.shortUrl),
 
       hasDownloadablePdf: Boolean(
+        raw.taxDetails?.localTaxInvoice === true ||
         sanitizeRazorpayUrl(raw.invoicePdfUrl) ||
         safeUrl
       ),
@@ -921,6 +1010,96 @@ class InvoiceService {
     return buffer;
   }
 
+  async generateLocalTaxInvoicePdf(invoice) {
+    const details = invoice.taxDetails || {};
+    const supplier = details.supplier || {};
+    const billing = invoice.billingAddress || {};
+
+    const money = (value) =>
+      `INR ${Number(value || 0).toFixed(2)}`;
+
+    const doc = new PDFDocument({
+      size: "A4",
+      margin: 48,
+      info: {
+        Title: `GST Tax Invoice ${invoice.invoiceNumber || invoice.id}`,
+        Author: supplier.legalName || "Host-Age",
+      },
+    });
+
+    const chunks = [];
+
+    const completed = new Promise((resolve, reject) => {
+      doc.on("data", (chunk) => chunks.push(chunk));
+      doc.on("end", () => resolve(Buffer.concat(chunks)));
+      doc.on("error", reject);
+    });
+
+    doc.fontSize(20).text("TAX INVOICE", { align: "center" });
+    doc.moveDown();
+
+    doc.fontSize(11).text(supplier.legalName || "Host-Age");
+    doc.fontSize(9).text(supplier.address || "");
+    doc.text(`GSTIN: ${supplier.gstin || ""}`);
+    doc.text(
+      `State: ${supplier.stateName || ""} (${supplier.stateCode || ""})`
+    );
+
+    doc.moveDown();
+    doc.fontSize(11).text(
+      `Invoice Number: ${invoice.invoiceNumber || invoice.id}`
+    );
+    doc.text(
+      `Invoice Date: ${
+        invoice.issuedAt
+          ? new Date(invoice.issuedAt).toLocaleDateString("en-IN")
+          : new Date().toLocaleDateString("en-IN")
+      }`
+    );
+
+    doc.moveDown();
+    doc.fontSize(12).text("Bill To");
+    doc.fontSize(10).text(invoice.customerName || "Customer");
+    doc.text(invoice.customerEmail || "");
+
+    [
+      billing.line1,
+      billing.line2,
+      billing.city,
+      billing.state,
+      billing.zipcode || billing.postalCode,
+      billing.country,
+    ].filter(Boolean).forEach((line) => doc.text(String(line)));
+
+    doc.moveDown();
+    doc.text(`Description: Host-Age ${invoice.plan || "Hosting Service"}`);
+    doc.text(`SAC Code: ${details.sacCode || ""}`);
+    doc.moveDown();
+
+    doc.text(`Taxable Value: ${money(invoice.amount)}`);
+    doc.text(`GST Rate: ${Number(details.gstRate || 0)}%`);
+
+    if (details.taxType === "CGST_SGST") {
+      doc.text(`CGST: ${money(details.cgstAmount)}`);
+      doc.text(`SGST: ${money(details.sgstAmount)}`);
+    } else if (details.taxType === "IGST") {
+      doc.text(`IGST: ${money(details.igstAmount)}`);
+    }
+
+    doc.moveDown();
+    doc.fontSize(12).text(`Total GST: ${money(invoice.gst)}`);
+    doc.fontSize(14).text(`Invoice Total: ${money(invoice.total)}`);
+
+    doc.moveDown();
+    doc.fontSize(8).text(
+      "This is a computer-generated tax invoice.",
+      { align: "center" }
+    );
+
+    doc.end();
+    return completed;
+  }
+
   async downloadCustomerInvoice(identifier, userId) {
     let invoice =
       await invoiceRepository.findByIdForUser(
@@ -930,6 +1109,22 @@ class InvoiceService {
 
     if (!invoice) {
       throw new ApiError(404, "Invoice not found");
+    }
+
+    const filename = `invoice-${sanitizeFilenamePart(
+      invoice.invoiceNumber || invoice.razorpayInvoiceId || invoice.id
+    )}.pdf`;
+
+    if (invoice.taxDetails?.localTaxInvoice === true) {
+      const buffer = await this.generateLocalTaxInvoicePdf(invoice);
+
+      return {
+        mode: "stream",
+        buffer,
+        filename,
+        contentType: "application/pdf",
+        invoice: this.formatInvoiceDto(invoice),
+      };
     }
 
     if (!invoice.razorpayInvoiceId) {
@@ -966,10 +1161,6 @@ class InvoiceService {
     if (!invoice.invoicePdfUrl && !invoice.shortUrl) {
       await refreshFromRazorpay();
     }
-
-    const filename = `invoice-${sanitizeFilenamePart(
-      invoice.invoiceNumber || invoice.razorpayInvoiceId
-    )}.pdf`;
 
     if (
       invoice.invoicePdfUrl &&
