@@ -71,6 +71,29 @@ const Payment = sequelize.define(
       allowNull: false,
     },
 
+    baseAmount: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: true,
+    },
+
+    gstAmount: {
+      type: DataTypes.DECIMAL(12, 2),
+      allowNull: false,
+      defaultValue: 0,
+    },
+
+    gstRate: {
+      type: DataTypes.DECIMAL(5, 2),
+      allowNull: false,
+      defaultValue: 0,
+    },
+
+    taxType: {
+      type: DataTypes.STRING(20),
+      allowNull: false,
+      defaultValue: "NONE",
+    },
+
     currency: {
       type: DataTypes.STRING(3),
       allowNull: false,

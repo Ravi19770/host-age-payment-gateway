@@ -23,6 +23,83 @@ const PLANS = {
   },
 };
 
+const calculatePaymentTax = ({ baseAmount, currency, billingAddress }) => {
+  const base = Number(baseAmount);
+
+  if (!Number.isFinite(base) || base <= 0) {
+    throw new ApiError(400, "Invalid payment base amount");
+  }
+
+  const disabledResult = {
+    baseAmount: base,
+    gstAmount: 0,
+    gstRate: 0,
+    taxType: "NONE",
+    cgstAmount: 0,
+    sgstAmount: 0,
+    igstAmount: 0,
+    totalAmount: base,
+  };
+
+  if (String(process.env.GST_ENABLED).toLowerCase() !== "true") {
+    return disabledResult;
+  }
+
+  if (String(currency).toUpperCase() !== "INR") {
+    return disabledResult;
+  }
+
+  const gstin = String(process.env.GSTIN || "").trim();
+  const supplierStateCode = String(
+    process.env.GST_REGISTERED_STATE_CODE || ""
+  ).trim();
+
+  const customerStateCode = String(
+    billingAddress?.stateCode ||
+    billingAddress?.state_code ||
+    ""
+  ).trim();
+
+  const gstRate = Number(process.env.GST_RATE || 18);
+
+  if (
+    !/^\d{2}[A-Z0-9]{13}$/.test(gstin) ||
+    !/^\d{2}$/.test(supplierStateCode) ||
+    gstin.slice(0, 2) !== supplierStateCode ||
+    !/^\d{2}$/.test(customerStateCode) ||
+    !Number.isFinite(gstRate) ||
+    gstRate <= 0 ||
+    gstRate > 100
+  ) {
+    throw new ApiError(
+      400,
+      "Valid GST registration and customer billing state code are required"
+    );
+  }
+
+  const gstAmount = Number((base * gstRate / 100).toFixed(2));
+  const sameState = supplierStateCode === customerStateCode;
+
+  const cgstAmount = sameState
+    ? Number((gstAmount / 2).toFixed(2))
+    : 0;
+
+  const sgstAmount = sameState
+    ? Number((gstAmount - cgstAmount).toFixed(2))
+    : 0;
+
+  return {
+    baseAmount: base,
+    gstAmount,
+    gstRate,
+    taxType: sameState ? "CGST_SGST" : "IGST",
+    cgstAmount,
+    sgstAmount,
+    igstAmount: sameState ? 0 : gstAmount,
+    totalAmount: Number((base + gstAmount).toFixed(2)),
+  };
+};
+
 const normalizePlan = (value) => {
   return String(value || "")
     .trim()
@@ -88,6 +165,10 @@ class PaymentService {
       customerName: raw.customerName,
       email: raw.email,
       amount: Number(raw.amount),
+      baseAmount: Number(raw.baseAmount ?? raw.amount),
+      gstAmount: Number(raw.gstAmount || 0),
+      gstRate: Number(raw.gstRate || 0),
+      taxType: raw.taxType || "NONE",
       currency: raw.currency,
       plan: raw.plan,
       domain: raw.domain,
@@ -164,7 +245,20 @@ class PaymentService {
       );
     }
 
-    const amount = PLANS[plan][currency];
+    const baseAmount = PLANS[plan][currency];
+
+    const billingAddress =
+      data.billingAddress ||
+      data.billing?.address ||
+      null;
+
+    const tax = calculatePaymentTax({
+      baseAmount,
+      currency,
+      billingAddress,
+    });
+
+    const amount = tax.totalAmount;
 
     const scopedIdempotencyKey =
       `u:${user.id}:${idempotencyKey}`;
@@ -223,11 +317,12 @@ class PaymentService {
         paymentId: uuidv4(),
         customerName,
         email,
-        billingAddress:
-          data.billingAddress ||
-          data.billing?.address ||
-          null,
+        billingAddress,
         amount,
+        baseAmount: tax.baseAmount,
+        gstAmount: tax.gstAmount,
+        gstRate: tax.gstRate,
+        taxType: tax.taxType,
         currency,
         paymentMethod: null,
         razorpayOrderId: order.id,
