@@ -23,6 +23,40 @@ const PLANS = {
   },
 };
 
+const classifyTax = ({
+  customerCountry,
+  customerStateCode,
+  supplierStateCode,
+  exportEligible,
+  validLut,
+}) => {
+  const country = String(customerCountry || "").trim().toUpperCase();
+
+  if (!country) {
+    return "REVIEW_REQUIRED";
+  }
+
+  // Foreign customers: never automatically add GST.
+  if (country !== "IN") {
+    if (!exportEligible) {
+      return "REVIEW_REQUIRED";
+    }
+
+    return validLut
+      ? "EXPORT_LUT"
+      : "REVIEW_REQUIRED";
+  }
+
+  if (!/^\d{2}$/.test(String(customerStateCode || "")) ||
+      !/^\d{2}$/.test(String(supplierStateCode || ""))) {
+    return "REVIEW_REQUIRED";
+  }
+
+  return String(customerStateCode) === String(supplierStateCode)
+    ? "DOMESTIC_CGST_SGST"
+    : "DOMESTIC_IGST";
+};
+
 const calculatePaymentTax = ({ baseAmount, currency, billingAddress }) => {
   const base = Number(baseAmount);
 
